@@ -1,13 +1,16 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
+import { MongoClient } from 'mongodb';
 
 dotenv.config();
 
 const app = express();
 
 const PORT = process.env.PORT || 8000;
-import { MongoClient } from 'mongodb';
+
+app.use(cors());
+app.use(express.json());
 
 const client = new MongoClient(process.env.MONGO_URI);
 
@@ -20,8 +23,10 @@ export async function connectToMongoDB() {
     console.dir(err);
   }
 }
+
 const db = client.db('BloodLink');
 const usersCollection = db.collection('user');
+const createDonationCollection = db.collection('createDonation');
 
 app.get('/', (req, res) => {
   res.send('Hello World!');
@@ -29,13 +34,26 @@ app.get('/', (req, res) => {
 
 app.get('/users', async (req, res) => {
   try {
-    const users = await usersCollection.find().toArray();   
+    const users = await usersCollection.find().toArray();
     res.json(users);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Internal Server Error' });
   }
 });
+// http://localhost:8000/donation
+app.post('/donation', async (req, res) => {
+  try {
+    const data = req.body;
+    const donation = await createDonationCollection.insertOne(data);
+    res.send(donation);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+connectToMongoDB();
 
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
