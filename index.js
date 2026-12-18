@@ -26,7 +26,7 @@ export async function connectToMongoDB() {
 
 const db = client.db('BloodLink');
 const usersCollection = db.collection('user');
-const createDonationCollection = db.collection('createDonation');
+const DonationCollection = db.collection('createDonation');
 
 app.get('/', (req, res) => {
   res.send('Hello World!');
@@ -45,14 +45,27 @@ app.get('/users', async (req, res) => {
 app.post('/donation', async (req, res) => {
   try {
     const data = req.body;
-    const donation = await createDonationCollection.insertOne(data);
+    const donation = await DonationCollection.insertOne(data);
     res.send(donation);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Internal Server Error' });
   }
 });
+app.get('/donations/:email', async (req, res) => {
+  try {
+    const email = req.params.email;
 
+    const query = { requesterEmail: email };
+
+    const data = await DonationCollection.find(query).toArray();
+
+    res.send(data);
+  } catch (error) {
+    console.error(error);
+    res.status(500).send({ message: "Internal Server Error" });
+  }
+});
 connectToMongoDB();
 
 app.listen(PORT, () => {
