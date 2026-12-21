@@ -8,7 +8,17 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 8000;
 
-app.use(cors());
+app.use(
+  cors({
+    origin: [
+      "http://localhost:3000",
+      "http://127.0.0.1:3000",
+    ],
+    credentials: true,
+  })
+);
+
+app.use(express.json());
 app.use(express.json());
 
 const client = new MongoClient(process.env.MONGO_URI);
@@ -49,6 +59,58 @@ app.get("/users", async (req, res) => {
   }
 });
 
+// Update User Role
+app.patch("/users/:id/role", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { role } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid user ID",
+      });
+    }
+
+    const allowedRoles = ["admin", "donor", "volunteer"];
+
+    if (!allowedRoles.includes(role)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid user role",
+      });
+    }
+
+    const result = await usersCollection.updateOne(
+      { _id: new ObjectId(id) },
+      {
+        $set: {
+          role,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "User role updated successfully",
+    });
+  } catch (error) {
+    console.error("Update User Role Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Internal Server Error",
+    });
+  }
+});
 // Create donation request
 app.post("/donation", async (req, res) => {
   try {
@@ -90,6 +152,23 @@ app.get("/donations/:email", async (req, res) => {
   }
 });
 
+// Get All Donation Requests
+app.get("/donations", async (req, res) => {
+  try {
+    const donations = await DonationCollection.find()
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).json(donations);
+  } catch (error) {
+    console.error("Get All Donations Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Internal Server Error",
+    });
+  }
+});
 // Get single donation request by ID
 app.get("/donation-details/:id", async (req, res) => {
   try {
