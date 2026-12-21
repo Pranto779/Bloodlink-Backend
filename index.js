@@ -1,12 +1,11 @@
-import express from 'express';
-import cors from 'cors';
-import dotenv from 'dotenv';
-import { MongoClient } from 'mongodb';
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import { MongoClient, ObjectId } from "mongodb";
 
 dotenv.config();
 
 const app = express();
-
 const PORT = process.env.PORT || 8000;
 
 app.use(cors());
@@ -20,54 +19,253 @@ export async function connectToMongoDB() {
     console.log("You successfully connected to MongoDB!");
     return client;
   } catch (err) {
-    console.dir(err);
+    console.error("MongoDB Connection Error:", err);
+    process.exit(1);
   }
 }
 
-const db = client.db('BloodLink');
-const usersCollection = db.collection('user');
-const DonationCollection = db.collection('createDonation');
+const db = client.db("BloodLink");
 
-app.get('/', (req, res) => {
-  res.send('Hello World!');
+const usersCollection = db.collection("user");
+const DonationCollection = db.collection("createDonation");
+
+// Home route
+app.get("/", (req, res) => {
+  res.send("Hello World!");
 });
 
-app.get('/users', async (req, res) => {
+// Get all users
+app.get("/users", async (req, res) => {
   try {
     const users = await usersCollection.find().toArray();
-    res.json(users);
+
+    res.status(200).json(users);
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: 'Internal Server Error' });
+
+    res.status(500).json({
+      error: "Internal Server Error",
+    });
   }
 });
-// http://localhost:8000/donation
-app.post('/donation', async (req, res) => {
+
+// Create donation request
+app.post("/donation", async (req, res) => {
   try {
     const data = req.body;
+
     const donation = await DonationCollection.insertOne(data);
-    res.send(donation);
+
+    res.status(201).json({
+      message: "Donation request created successfully",
+      insertedId: donation.insertedId,
+    });
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: 'Internal Server Error' });
+
+    res.status(500).json({
+      error: "Internal Server Error",
+    });
   }
 });
-app.get('/donations/:email', async (req, res) => {
+
+// Get donation requests by requester email
+app.get("/donations/:email", async (req, res) => {
   try {
     const email = req.params.email;
 
-    const query = { requesterEmail: email };
+    const query = {
+      requesterEmail: email,
+    };
 
     const data = await DonationCollection.find(query).toArray();
 
-    res.send(data);
+    res.status(200).json(data);
   } catch (error) {
     console.error(error);
-    res.status(500).send({ message: "Internal Server Error" });
+
+    res.status(500).json({
+      message: "Internal Server Error",
+    });
   }
 });
-connectToMongoDB();
 
-app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
+// Get single donation request by ID
+app.get("/donation-details/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        message: "Invalid donation request ID",
+      });
+    }
+
+    const donation = await DonationCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!donation) {
+      return res.status(404).json({
+        message: "Donation request not found",
+      });
+    }
+
+    res.status(200).json(donation);
+  } catch (error) {
+    console.error(error);
+
+    res.status(500).json({
+      message: "Internal Server Error",
+    });
+  }
 });
+
+// Update donation request
+app.put("/donations/update/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const updatedData = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        message: "Invalid donation request ID",
+      });
+    }
+
+    delete updatedData._id;
+
+    const result = await DonationCollection.updateOne(
+      {
+        _id: new ObjectId(id),
+      },
+      {
+        $set: updatedData,
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({
+        message: "Donation request not found",
+      });
+    }
+
+    res.status(200).json({
+      message: "Donation request updated successfully",
+    });
+  } catch (error) {
+    console.error(error);
+
+    res.status(500).json({
+      message: "Internal Server Error",
+    });
+  }
+});
+
+// Delete donation request
+app.delete("/donations/delete/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        message: "Invalid donation request ID",
+      });
+    }
+
+    const result = await DonationCollection.deleteOne({
+      _id: new ObjectId(id),
+    });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).json({
+        message: "Donation request not found",
+      });
+    }
+
+    res.status(200).json({
+      message: "Donation request deleted successfully",
+    });
+  } catch (error) {
+    console.error(error);
+
+    res.status(500).json({
+      message: "Internal Server Error",
+    });
+  }
+});
+
+// Update donation request status
+app.patch("/donations/:id/status", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status, donorName, donorEmail } = req.body;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        message: "Invalid donation request ID",
+      });
+    }
+
+    const allowedStatuses = [
+      "pending",
+      "inprogress",
+      "done",
+      "canceled",
+    ];
+
+    if (!allowedStatuses.includes(status)) {
+      return res.status(400).json({
+        message: "Invalid donation status",
+      });
+    }
+
+    const updateData = {
+      status,
+    };
+
+    if (donorName !== undefined) {
+      updateData.donorName = donorName;
+    }
+
+    if (donorEmail !== undefined) {
+      updateData.donorEmail = donorEmail;
+    }
+
+    const result = await DonationCollection.updateOne(
+      {
+        _id: new ObjectId(id),
+      },
+      {
+        $set: updateData,
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({
+        message: "Donation request not found",
+      });
+    }
+
+    res.status(200).json({
+      message: "Donation status updated successfully",
+    });
+  } catch (error) {
+    console.error(error);
+
+    res.status(500).json({
+      message: "Internal Server Error",
+    });
+  }
+});
+
+// Connect MongoDB and start server
+async function startServer() {
+  await connectToMongoDB();
+
+  app.listen(PORT, () => {
+    console.log(`Server is running on port ${PORT}`);
+  });
+}
+
+startServer();
