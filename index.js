@@ -19,7 +19,6 @@ app.use(
 );
 
 app.use(express.json());
-app.use(express.json());
 
 const client = new MongoClient(process.env.MONGO_URI);
 
@@ -58,7 +57,58 @@ app.get("/users", async (req, res) => {
     });
   }
 });
+// Update User Status
+app.patch("/users/:id/status", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
 
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid user ID",
+      });
+    }
+
+    const allowedStatuses = ["active", "blocked"];
+
+    if (!allowedStatuses.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid user status",
+      });
+    }
+
+    const result = await usersCollection.updateOne(
+      { _id: new ObjectId(id) },
+      {
+        $set: {
+          status,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `User ${status} successfully`,
+    });
+  } catch (error) {
+    console.error("Update User Status Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Internal Server Error",
+    });
+  }
+});
 // Update User Role
 app.patch("/users/:id/role", async (req, res) => {
   try {
