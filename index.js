@@ -1,25 +1,23 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
+import Stripe from "stripe";
+import { GoogleGenAI } from "@google/genai";
 import { MongoClient, ObjectId } from "mongodb";
 
 dotenv.config();
 
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY_ONE
+});
+
 const app = express();
 const PORT = process.env.PORT || 8000;
 
-app.use(
-  cors({
-    origin: [
-      "http://localhost:3000",
-      "http://127.0.0.1:3000",
-    ],
-    credentials: true,
-  })
-);
+// Stripe initialization
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
-app.use(express.json());
-
+// MongoDB connection
 const client = new MongoClient(process.env.MONGO_URI);
 
 export async function connectToMongoDB() {
@@ -37,6 +35,313 @@ const db = client.db("BloodLink");
 
 const usersCollection = db.collection("user");
 const DonationCollection = db.collection("createDonation");
+const paymentsCollection = db.collection("payments");
+
+// CORS
+app.use(
+  cors({
+    origin: [
+      "http://localhost:3000",
+      "http://127.0.0.1:3000",
+    ],
+    credentials: true,
+  })
+);
+
+
+// Stripe Webhook
+// Must be before express.json()
+app.post(
+  "/payments/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    const signature = req.headers["stripe-signature"];
+
+    let event;
+
+    try {
+      event = stripe.webhooks.constructEvent(
+        req.body,
+        signature,
+        process.env.STRIPE_WEBHOOK_SECRET
+      );
+    } catch (error) {
+      console.error("Webhook Error:", error.message);
+
+      return res.status(400).send("Webhook signature verification failed");
+    }
+
+    try {
+      if (event.type === "checkout.session.completed") {
+        const session = event.data.object;
+
+        if (session.payment_status === "paid") {
+          await paymentsCollection.updateOne(
+            { sessionId: session.id },
+            {
+              $set: {
+                status: "paid",
+                paymentIntentId: session.payment_intent ?? null,
+                updatedAt: new Date(),
+              },
+            }
+          );
+        }
+      }
+
+      if (event.type === "checkout.session.expired") {
+        const session = event.data.object;
+
+        await paymentsCollection.updateOne(
+          { sessionId: session.id },
+          {
+            $set: {
+              status: "cancelled",
+              updatedAt: new Date(),
+            },
+          }
+        );
+      }
+
+      res.json({ received: true });
+    } catch (error) {
+      console.error("Webhook processing error:", error);
+
+      res.status(500).json({
+        message: "Webhook processing failed",
+      });
+    }
+  }
+);
+
+// Normal JSON middleware
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// ========================================
+// Gemini AI Chat API
+// ========================================
+
+// Parse plain-text/JSON-without-header bodies only for this route.
+// Normal JSON and urlencoded bodies are already parsed above.
+const parseAiChatTextBody = express.text({ type: () => true });
+
+app.post("/ai/chat", parseAiChatTextBody, async (req, res) => {
+  try {
+    let body = req.body;
+
+    if (typeof body === "string") {
+      try {
+        body = JSON.parse(body);
+      } catch {
+        body = { message: body };
+      }
+    }
+
+    if (Array.isArray(body)) {
+      body = { messages: body };
+    }
+
+    if (!body || typeof body !== "object") {
+      body = {};
+    }
+
+    if (
+      body.data &&
+      typeof body.data === "object" &&
+      !body.message &&
+      !body.prompt &&
+      !body.text &&
+      !Array.isArray(body.messages)
+    ) {
+      body = body.data;
+    }
+
+    const extractText = (value) => {
+      if (typeof value === "string") {
+        return value;
+      }
+
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          const text = extractText(item);
+          if (text?.trim()) {
+            return text;
+          }
+        }
+      }
+
+      if (value && typeof value === "object") {
+        if (typeof value.text === "string" && value.text.trim()) {
+          return value.text;
+        }
+
+        if (typeof value.content === "string" && value.content.trim()) {
+          return value.content;
+        }
+
+        if (value.parts !== undefined) {
+          return extractText(value.parts);
+        }
+      }
+
+      return undefined;
+    };
+
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    let lastUserIndex = -1;
+    let lastUserMessage = null;
+
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const item = messages[index];
+      const text =
+        typeof item === "string"
+          ? item
+          : item && ["user", "human"].includes(item.role)
+            ? extractText(item.content ?? item.text ?? item.parts)
+            : undefined;
+
+      if (text?.trim()) {
+        lastUserIndex = index;
+        lastUserMessage = { role: "user", content: text };
+        break;
+      }
+    }
+
+    const messageKeys = [
+      "message",
+      "prompt",
+      "text",
+      "query",
+      "input",
+      "question",
+      "content",
+      "msg",
+      "contents",
+    ];
+
+    let message;
+    for (const key of messageKeys) {
+      const text = extractText(body[key]);
+      if (text?.trim()) {
+        message = text;
+        break;
+      }
+    }
+
+    if (!message && lastUserMessage?.content?.trim()) {
+      message = lastUserMessage.content;
+    }
+
+    if (!message) {
+      const fallbackKey = Object.keys(body).find(
+        (key) =>
+          !["history", "conversationHistory", "messages"].includes(key) &&
+          typeof body[key] === "string" &&
+          body[key].trim()
+      );
+
+      if (fallbackKey) {
+        message = body[fallbackKey];
+      }
+    }
+
+    if (!message) {
+      for (const key of ["message", "prompt", "text", "query", "input"]) {
+        const text = extractText(req.query?.[key]);
+        if (text?.trim()) {
+          message = text;
+          break;
+        }
+      }
+    }
+
+    const history = Array.isArray(body.history)
+      ? body.history
+      : Array.isArray(body.conversationHistory)
+        ? body.conversationHistory
+        : messages.filter((_, index) => index !== lastUserIndex);
+
+    if (
+      !message ||
+      typeof message !== "string" ||
+      !message.trim()
+    ) {
+      console.error("Gemini AI Request Error: message missing", {
+        contentType: req.headers["content-type"],
+        bodyType: typeof req.body,
+        bodyKeys:
+          req.body && typeof req.body === "object"
+            ? Object.keys(req.body)
+            : [],
+        bodyPreview:
+          typeof req.body === "string"
+            ? req.body.slice(0, 300)
+            : req.body && typeof req.body === "object"
+              ? JSON.stringify(req.body).slice(0, 300)
+              : undefined,
+        queryKeys: Object.keys(req.query || {}),
+      });
+
+      return res.status(400).json({
+        success: false,
+        message: "Message is required",
+      });
+    }
+
+    const conversationHistory = Array.isArray(history)
+      ? history
+          .slice(-10)
+          .filter(
+            (item) =>
+              item &&
+              ["user", "assistant"].includes(item.role) &&
+              typeof item.content === "string"
+          )
+          .map((item) => {
+            const role = item.role === "assistant" ? "AI" : "User";
+            return `${role}: ${item.content}`;
+          })
+          .join("\n")
+      : "";
+
+    const response = await ai.models.generateContent({
+      model: "gemini-3.8-flash",
+
+      contents: `${conversationHistory}\nUser: ${message.trim()}`,
+
+      config: {
+        systemInstruction:
+          "You are BloodLink AI Assistant. Help users with general questions and provide helpful guidance about BloodLink and blood donation. Reply in the same language used by the user. Never provide medical diagnosis or emergency medical advice.",
+
+        maxOutputTokens: 2048,
+      },
+    });
+
+    const reply = response.text;
+
+    if (!reply) {
+      throw new Error("Gemini returned an empty response");
+    }
+
+    res.status(200).json({
+      success: true,
+      reply,
+    });
+  } catch (error) {
+    console.error("Gemini AI Error:", {
+      name: error?.name,
+      message: error?.message,
+      status: error?.status,
+      stack: error?.stack,
+    });
+
+    res.status(500).json({
+      success: false,
+      message: "AI response generation failed",
+    });
+  }
+});
 
 // Home route
 app.get("/", (req, res) => {
@@ -57,6 +362,7 @@ app.get("/users", async (req, res) => {
     });
   }
 });
+
 // Update User Status
 app.patch("/users/:id/status", async (req, res) => {
   try {
@@ -109,6 +415,7 @@ app.patch("/users/:id/status", async (req, res) => {
     });
   }
 });
+
 // Update User Role
 app.patch("/users/:id/role", async (req, res) => {
   try {
@@ -161,6 +468,7 @@ app.patch("/users/:id/role", async (req, res) => {
     });
   }
 });
+
 // Create donation request
 app.post("/donation", async (req, res) => {
   try {
@@ -219,6 +527,7 @@ app.get("/donations", async (req, res) => {
     });
   }
 });
+
 // Get single donation request by ID
 app.get("/donation-details/:id", async (req, res) => {
   try {
@@ -384,6 +693,183 @@ app.patch("/donations/:id/status", async (req, res) => {
 
     res.status(500).json({
       message: "Internal Server Error",
+    });
+  }
+});
+
+// ========================================
+// Stripe Payment APIs
+// ========================================
+
+// Create Checkout Session
+app.post("/payments/create-checkout-session", async (req, res) => {
+  try {
+    const { userId, userName, userEmail, amount } = req.body;
+
+    if (!userId || !userName || !userEmail || !amount) {
+      return res.status(400).json({
+        success: false,
+        message: "All fields are required",
+      });
+    }
+
+    const donationAmount = Number(amount);
+
+    if (
+      !Number.isFinite(donationAmount) ||
+      donationAmount < 1 ||
+      donationAmount > 100000
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Amount must be between 1 and 100000 BDT",
+      });
+    }
+
+    const payment = {
+      userId,
+      userName,
+      userEmail,
+      amount: donationAmount,
+      currency: "bdt",
+      status: "pending",
+      sessionId: null,
+      paymentIntentId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    const result = await paymentsCollection.insertOne(payment);
+
+    const session = await stripe.checkout.sessions.create({
+      payment_method_types: ["card"],
+
+      mode: "payment",
+
+      customer_email: userEmail,
+
+      line_items: [
+        {
+          price_data: {
+            currency: "bdt",
+            product_data: {
+              name: "BloodLink Donation",
+              description: "Voluntary BloodLink donation",
+            },
+            unit_amount: Math.round(donationAmount * 100),
+          },
+          quantity: 1,
+        },
+      ],
+
+      metadata: {
+        paymentId: result.insertedId.toString(),
+        userId,
+      },
+
+      success_url: `${process.env.FRONTEND_URL}/dashboard/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+
+      cancel_url: `${process.env.FRONTEND_URL}/dashboard/payment/cancel`,
+    });
+
+    await paymentsCollection.updateOne(
+      { _id: result.insertedId },
+      {
+        $set: {
+          sessionId: session.id,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    res.status(200).json({
+      success: true,
+      url: session.url,
+      sessionId: session.id,
+    });
+  } catch (error) {
+    console.error("Create Payment Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Payment session creation failed",
+    });
+  }
+});
+
+// Get All Payments
+app.get("/payments", async (req, res) => {
+  try {
+    const payments = await paymentsCollection
+      .find()
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).json({
+      success: true,
+      payments,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch payments",
+    });
+  }
+});
+
+// Get Payment By ID
+app.get("/payments/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payment ID",
+      });
+    }
+
+    const payment = await paymentsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!payment) {
+      return res.status(404).json({
+        success: false,
+        message: "Payment not found",
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      payment,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch payment",
+    });
+  }
+});
+
+// Get User Payment History
+app.get("/payments/user/:email", async (req, res) => {
+  try {
+    const { email } = req.params;
+
+    const payments = await paymentsCollection
+      .find({ userEmail: email })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).json({
+      success: true,
+      payments,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch user payments",
     });
   }
 });
