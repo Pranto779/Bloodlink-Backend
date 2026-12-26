@@ -4,6 +4,7 @@ import dotenv from "dotenv";
 import Stripe from "stripe";
 import { GoogleGenAI } from "@google/genai";
 import { MongoClient, ObjectId } from "mongodb";
+import { createAuthMiddleware } from "./middleware/auth.js";
 
 dotenv.config();
 
@@ -37,6 +38,107 @@ const usersCollection = db.collection("user");
 const DonationCollection = db.collection("createDonation");
 const paymentsCollection = db.collection("payments");
 
+const { verifyToken, verifyAdmin, requireRoles } =
+  createAuthMiddleware({ usersCollection });
+
+const DONOR_EDITABLE_DONATION_FIELDS = [
+  "recipientName",
+  "recipientDistrict",
+  "recipientUpazila",
+  "recipientDistrictId",
+  "recipientUpazilaId",
+  "hospitalName",
+  "recipientHospital",
+  "fullAddress",
+  "bloodGroup",
+  "donationDate",
+  "donationTime",
+  "requestMessage",
+];
+
+function normalizeEmail(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function exactEmailRegex(value) {
+  return new RegExp(`^${escapeRegex(value)}$`, "i");
+}
+
+function isDonationOwner(donation, user) {
+  if (!donation || !user) return false;
+
+  const requesterId =
+    donation.requesterId !== undefined && donation.requesterId !== null
+      ? String(donation.requesterId).trim()
+      : "";
+
+  if (requesterId) {
+    return requesterId === String(user.id);
+  }
+
+  const requesterEmail = normalizeEmail(donation.requesterEmail);
+  return Boolean(requesterEmail) && requesterEmail === normalizeEmail(user.email);
+}
+
+function isAssignedDonor(donation, user) {
+  if (!donation || !user) return false;
+
+  const donorId =
+    donation.donorId !== undefined && donation.donorId !== null
+      ? String(donation.donorId).trim()
+      : "";
+
+  if (donorId && donorId === String(user.id)) {
+    return true;
+  }
+
+  const donorEmail = normalizeEmail(donation.donorEmail);
+  return Boolean(donorEmail) && donorEmail === normalizeEmail(user.email);
+}
+
+function isPaymentOwner(payment, user) {
+  if (!payment || !user) return false;
+
+  const ownerIds = [payment.userId, payment.donorId]
+    .filter((value) => value !== undefined && value !== null)
+    .map((value) => String(value).trim())
+    .filter(Boolean);
+
+  if (ownerIds.length > 0) {
+    return ownerIds.some(
+      (value) =>
+        value === String(user.id) ||
+        normalizeEmail(value) === normalizeEmail(user.email)
+    );
+  }
+
+  const ownerEmails = [payment.userEmail, payment.donorEmail]
+    .map(normalizeEmail)
+    .filter(Boolean);
+
+  return ownerEmails.includes(normalizeEmail(user.email));
+}
+
+function pickFields(source, fields) {
+  if (!source || typeof source !== "object" || Array.isArray(source)) {
+    return {};
+  }
+
+  const picked = {};
+
+  for (const field of fields) {
+    if (Object.prototype.hasOwnProperty.call(source, field)) {
+      picked[field] = source[field];
+    }
+  }
+
+  return picked;
+}
+
 // CORS
 app.use(
   cors({
@@ -45,7 +147,8 @@ app.use(
       "http://127.0.0.1:3000",
       "https://blood-link-wine.vercel.app"
     ],
-    
+    allowedHeaders: ["Content-Type", "Authorization"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     credentials: true,
   })
 );
@@ -399,7 +502,7 @@ app.get("/", (req, res) => {
 });
 
 // Get all users
-app.get("/users", async (req, res) => {
+app.get("/users", verifyToken, verifyAdmin, async (req, res) => {
   try {
     const users = await usersCollection.find().toArray();
 
@@ -414,7 +517,7 @@ app.get("/users", async (req, res) => {
 });
 
 // Update User Status
-app.patch("/users/:id/status", async (req, res) => {
+app.patch("/users/:id/status", verifyToken, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
@@ -467,7 +570,7 @@ app.patch("/users/:id/status", async (req, res) => {
 });
 
 // Update User Role
-app.patch("/users/:id/role", async (req, res) => {
+app.patch("/users/:id/role", verifyToken, verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { role } = req.body;
@@ -520,33 +623,91 @@ app.patch("/users/:id/role", async (req, res) => {
 });
 
 // Create donation request
-app.post("/donation", async (req, res) => {
-  try {
-    const data = req.body;
+app.post(
+  "/donation",
+  verifyToken,
+  requireRoles("donor", "admin"),
+  async (req, res) => {
+    try {
+      const body =
+        req.body && typeof req.body === "object" && !Array.isArray(req.body)
+          ? req.body
+          : {};
+      const now = new Date();
+      let donationData;
 
-    const donation = await DonationCollection.insertOne(data);
+      if (req.user.role === "admin") {
+        donationData = { ...body };
+        delete donationData._id;
 
-    res.status(201).json({
-      message: "Donation request created successfully",
-      insertedId: donation.insertedId,
-    });
-  } catch (err) {
-    console.error(err);
+        if (donationData.requesterId === undefined) {
+          donationData.requesterId = req.user.id;
+        }
+        if (donationData.requesterName === undefined) {
+          donationData.requesterName = req.user.name;
+        }
+        if (donationData.requesterEmail === undefined) {
+          donationData.requesterEmail = req.user.email;
+        }
+        if (donationData.status === undefined) {
+          donationData.status = "pending";
+        }
+        if (donationData.createdAt === undefined) {
+          donationData.createdAt = now;
+        }
+        if (donationData.updatedAt === undefined) {
+          donationData.updatedAt = now;
+        }
+      } else {
+        donationData = pickFields(body, DONOR_EDITABLE_DONATION_FIELDS);
+        donationData.requesterId = req.user.id;
+        donationData.requesterName = req.user.name;
+        donationData.requesterEmail = req.user.email;
+        donationData.status = "pending";
+        donationData.createdAt = now;
+        donationData.updatedAt = now;
+      }
 
-    res.status(500).json({
-      error: "Internal Server Error",
-    });
+      const donation = await DonationCollection.insertOne(donationData);
+
+      res.status(201).json({
+        message: "Donation request created successfully",
+        insertedId: donation.insertedId,
+      });
+    } catch (err) {
+      console.error(err);
+
+      res.status(500).json({
+        error: "Internal Server Error",
+      });
+    }
   }
-});
+);
 
 // Get donation requests by requester email
-app.get("/donations/:email", async (req, res) => {
+app.get("/donations/:email", verifyToken, async (req, res) => {
   try {
-    const email = req.params.email;
+    const requestedEmail = String(req.params.email || "").trim();
+    const canViewAnyRequest =
+      req.user.role === "admin" || req.user.role === "volunteer";
 
-    const query = {
-      requesterEmail: email,
-    };
+    if (
+      !canViewAnyRequest &&
+      normalizeEmail(requestedEmail) !== normalizeEmail(req.user.email)
+    ) {
+      return res.status(403).json({
+        message: "Forbidden",
+      });
+    }
+
+    const query = canViewAnyRequest
+      ? { requesterEmail: exactEmailRegex(requestedEmail) }
+      : {
+          $or: [
+            { requesterEmail: exactEmailRegex(req.user.email) },
+            { requesterId: req.user.id },
+          ],
+        };
 
     const data = await DonationCollection.find(query).toArray();
 
@@ -579,7 +740,7 @@ app.get("/donations", async (req, res) => {
 });
 
 // Get single donation request by ID
-app.get("/donation-details/:id", async (req, res) => {
+app.get("/donation-details/:id", verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -599,6 +760,21 @@ app.get("/donation-details/:id", async (req, res) => {
       });
     }
 
+    const canViewAnyRequest =
+      req.user.role === "admin" || req.user.role === "volunteer";
+
+    if (!canViewAnyRequest) {
+      const isPublicPendingRequest = donation.status === "pending";
+      const ownsRequest = isDonationOwner(donation, req.user);
+      const isAssigned = isAssignedDonor(donation, req.user);
+
+      if (!isPublicPendingRequest && !ownsRequest && !isAssigned) {
+        return res.status(403).json({
+          message: "Forbidden",
+        });
+      }
+    }
+
     res.status(200).json(donation);
   } catch (error) {
     console.error(error);
@@ -610,10 +786,9 @@ app.get("/donation-details/:id", async (req, res) => {
 });
 
 // Update donation request
-app.put("/donations/update/:id", async (req, res) => {
+app.put("/donations/update/:id", verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
-    const updatedData = req.body;
 
     if (!ObjectId.isValid(id)) {
       return res.status(400).json({
@@ -621,14 +796,53 @@ app.put("/donations/update/:id", async (req, res) => {
       });
     }
 
-    delete updatedData._id;
+    if (req.user.role !== "admin" && req.user.role !== "donor") {
+      return res.status(403).json({
+        message: "Forbidden",
+      });
+    }
+
+    const body =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? req.body
+        : {};
+    const donationId = new ObjectId(id);
+    let updates;
+
+    if (req.user.role === "admin") {
+      updates = { ...body };
+    } else {
+      const existing = await DonationCollection.findOne({ _id: donationId });
+
+      if (!existing) {
+        return res.status(404).json({
+          message: "Donation request not found",
+        });
+      }
+
+      if (!isDonationOwner(existing, req.user)) {
+        return res.status(403).json({
+          message: "Forbidden",
+        });
+      }
+
+      updates = pickFields(body, DONOR_EDITABLE_DONATION_FIELDS);
+    }
+
+    delete updates._id;
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({
+        message: "No editable donation request fields provided",
+      });
+    }
 
     const result = await DonationCollection.updateOne(
       {
-        _id: new ObjectId(id),
+        _id: donationId,
       },
       {
-        $set: updatedData,
+        $set: updates,
       }
     );
 
@@ -651,7 +865,7 @@ app.put("/donations/update/:id", async (req, res) => {
 });
 
 // Delete donation request
-app.delete("/donations/delete/:id", async (req, res) => {
+app.delete("/donations/delete/:id", verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -661,8 +875,32 @@ app.delete("/donations/delete/:id", async (req, res) => {
       });
     }
 
+    if (req.user.role !== "admin" && req.user.role !== "donor") {
+      return res.status(403).json({
+        message: "Forbidden",
+      });
+    }
+
+    const donationId = new ObjectId(id);
+
+    if (req.user.role === "donor") {
+      const existing = await DonationCollection.findOne({ _id: donationId });
+
+      if (!existing) {
+        return res.status(404).json({
+          message: "Donation request not found",
+        });
+      }
+
+      if (!isDonationOwner(existing, req.user)) {
+        return res.status(403).json({
+          message: "Forbidden",
+        });
+      }
+    }
+
     const result = await DonationCollection.deleteOne({
-      _id: new ObjectId(id),
+      _id: donationId,
     });
 
     if (result.deletedCount === 0) {
@@ -684,10 +922,10 @@ app.delete("/donations/delete/:id", async (req, res) => {
 });
 
 // Update donation request status
-app.patch("/donations/:id/status", async (req, res) => {
+app.patch("/donations/:id/status", verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, donorName, donorEmail } = req.body;
+    const { status, donorName, donorEmail } = req.body || {};
 
     if (!ObjectId.isValid(id)) {
       return res.status(400).json({
@@ -708,21 +946,123 @@ app.patch("/donations/:id/status", async (req, res) => {
       });
     }
 
-    const updateData = {
-      status,
-    };
+    const donationId = new ObjectId(id);
 
-    if (donorName !== undefined) {
-      updateData.donorName = donorName;
+    if (req.user.role === "donor") {
+      const existing = await DonationCollection.findOne({ _id: donationId });
+
+      if (!existing) {
+        return res.status(404).json({
+          message: "Donation request not found",
+        });
+      }
+
+      if (isDonationOwner(existing, req.user)) {
+        if (status !== "done" && status !== "canceled") {
+          return res.status(403).json({
+            message:
+              "Donors can only mark their own in-progress requests as done or canceled",
+          });
+        }
+
+        if (existing.status !== "inprogress") {
+          return res.status(403).json({
+            message:
+              "Only in-progress donation requests can be marked done or canceled",
+          });
+        }
+
+        const updated = await DonationCollection.findOneAndUpdate(
+          {
+            _id: donationId,
+            status: "inprogress",
+          },
+          {
+            $set: { status },
+          },
+          { returnDocument: "after" }
+        );
+
+        if (!updated) {
+          return res.status(409).json({
+            message:
+              "Donation request status changed. Please refresh and try again",
+          });
+        }
+
+        return res.status(200).json({
+          message: "Donation status updated successfully",
+        });
+      }
+
+      if (status !== "inprogress") {
+        return res.status(403).json({
+          message:
+            "Donors can only claim another user's pending request as in progress",
+        });
+      }
+
+      const claimed = await DonationCollection.findOneAndUpdate(
+        {
+          _id: donationId,
+          status: "pending",
+        },
+        {
+          $set: {
+            status: "inprogress",
+            donorName: req.user.name,
+            donorEmail: req.user.email,
+          },
+        },
+        { returnDocument: "after" }
+      );
+
+      if (!claimed) {
+        const stillExists = await DonationCollection.findOne(
+          { _id: donationId },
+          { projection: { _id: 1 } }
+        );
+
+        if (!stillExists) {
+          return res.status(404).json({
+            message: "Donation request not found",
+          });
+        }
+
+        return res.status(409).json({
+          message: "Donation request is no longer available for claiming",
+        });
+      }
+
+      return res.status(200).json({
+        message: "Donation status updated successfully",
+      });
     }
 
-    if (donorEmail !== undefined) {
-      updateData.donorEmail = donorEmail;
+    const updateData = { status };
+
+    if (req.user.role === "volunteer") {
+      if (status === "inprogress") {
+        updateData.donorName = req.user.name;
+        updateData.donorEmail = req.user.email;
+      }
+    } else if (req.user.role === "admin") {
+      if (donorName !== undefined) {
+        updateData.donorName = donorName;
+      }
+
+      if (donorEmail !== undefined) {
+        updateData.donorEmail = donorEmail;
+      }
+    } else {
+      return res.status(403).json({
+        message: "Forbidden",
+      });
     }
 
     const result = await DonationCollection.updateOne(
       {
-        _id: new ObjectId(id),
+        _id: donationId,
       },
       {
         $set: updateData,
@@ -752,103 +1092,110 @@ app.patch("/donations/:id/status", async (req, res) => {
 // ========================================
 
 // Create Checkout Session
-app.post("/payments/create-checkout-session", async (req, res) => {
-  try {
-    const { userId, userName, userEmail, amount } = req.body;
+app.post(
+  "/payments/create-checkout-session",
+  verifyToken,
+  async (req, res) => {
+    try {
+      const { amount } = req.body || {};
+      const userId = req.user.id;
+      const userName = req.user.name;
+      const userEmail = req.user.email;
 
-    if (!userId || !userName || !userEmail || !amount) {
-      return res.status(400).json({
-        success: false,
-        message: "All fields are required",
-      });
-    }
-
-    const donationAmount = Number(amount);
-
-    if (
-      !Number.isFinite(donationAmount) ||
-      donationAmount < 1 ||
-      donationAmount > 100000
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Amount must be between 1 and 100000 BDT",
-      });
-    }
-
-    const payment = {
-      userId,
-      userName,
-      userEmail,
-      amount: donationAmount,
-      currency: "bdt",
-      status: "pending",
-      sessionId: null,
-      paymentIntentId: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    };
-
-    const result = await paymentsCollection.insertOne(payment);
-
-    const session = await stripe.checkout.sessions.create({
-      payment_method_types: ["card"],
-
-      mode: "payment",
-
-      customer_email: userEmail,
-
-      line_items: [
-        {
-          price_data: {
-            currency: "bdt",
-            product_data: {
-              name: "BloodLink Donation",
-              description: "Voluntary BloodLink donation",
-            },
-            unit_amount: Math.round(donationAmount * 100),
-          },
-          quantity: 1,
-        },
-      ],
-
-      metadata: {
-        paymentId: result.insertedId.toString(),
-        userId,
-      },
-
-      success_url: `${process.env.FRONTEND_URL}/dashboard/payment/success?session_id={CHECKOUT_SESSION_ID}`,
-
-      cancel_url: `${process.env.FRONTEND_URL}/dashboard/payment/cancel`,
-    });
-
-    await paymentsCollection.updateOne(
-      { _id: result.insertedId },
-      {
-        $set: {
-          sessionId: session.id,
-          updatedAt: new Date(),
-        },
+      if (!userId || !userName || !userEmail || !amount) {
+        return res.status(400).json({
+          success: false,
+          message: "All fields are required",
+        });
       }
-    );
 
-    res.status(200).json({
-      success: true,
-      url: session.url,
-      sessionId: session.id,
-    });
-  } catch (error) {
-    console.error("Create Payment Error:", error);
+      const donationAmount = Number(amount);
 
-    res.status(500).json({
-      success: false,
-      message: "Payment session creation failed",
-    });
+      if (
+        !Number.isFinite(donationAmount) ||
+        donationAmount < 1 ||
+        donationAmount > 100000
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Amount must be between 1 and 100000 BDT",
+        });
+      }
+
+      const payment = {
+        userId,
+        userName,
+        userEmail,
+        amount: donationAmount,
+        currency: "bdt",
+        status: "pending",
+        sessionId: null,
+        paymentIntentId: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      const result = await paymentsCollection.insertOne(payment);
+
+      const session = await stripe.checkout.sessions.create({
+        payment_method_types: ["card"],
+
+        mode: "payment",
+
+        customer_email: userEmail,
+
+        line_items: [
+          {
+            price_data: {
+              currency: "bdt",
+              product_data: {
+                name: "BloodLink Donation",
+                description: "Voluntary BloodLink donation",
+              },
+              unit_amount: Math.round(donationAmount * 100),
+            },
+            quantity: 1,
+          },
+        ],
+
+        metadata: {
+          paymentId: result.insertedId.toString(),
+          userId,
+        },
+
+        success_url: `${process.env.FRONTEND_URL}/dashboard/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+
+        cancel_url: `${process.env.FRONTEND_URL}/dashboard/payment/cancel`,
+      });
+
+      await paymentsCollection.updateOne(
+        { _id: result.insertedId },
+        {
+          $set: {
+            sessionId: session.id,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      res.status(200).json({
+        success: true,
+        url: session.url,
+        sessionId: session.id,
+      });
+    } catch (error) {
+      console.error("Create Payment Error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Payment session creation failed",
+      });
+    }
   }
-});
+);
 
 // Get All Payments
-app.get("/payments", async (req, res) => {
+app.get("/payments", verifyToken, verifyAdmin, async (req, res) => {
   try {
     const payments = await paymentsCollection
       .find()
@@ -868,7 +1215,7 @@ app.get("/payments", async (req, res) => {
 });
 
 // Get Payment By ID
-app.get("/payments/:id", async (req, res) => {
+app.get("/payments/:id", verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -890,6 +1237,16 @@ app.get("/payments/:id", async (req, res) => {
       });
     }
 
+    if (
+      req.user.role !== "admin" &&
+      !isPaymentOwner(payment, req.user)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden",
+      });
+    }
+
     res.status(200).json({
       success: true,
       payment,
@@ -903,12 +1260,32 @@ app.get("/payments/:id", async (req, res) => {
 });
 
 // Get User Payment History
-app.get("/payments/user/:email", async (req, res) => {
+app.get("/payments/user/:email", verifyToken, async (req, res) => {
   try {
     const { email } = req.params;
+    const isAdmin = req.user.role === "admin";
+
+    if (
+      !isAdmin &&
+      normalizeEmail(email) !== normalizeEmail(req.user.email)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden",
+      });
+    }
+
+    const query = isAdmin
+      ? { userEmail: exactEmailRegex(email) }
+      : {
+          $or: [
+            { userEmail: exactEmailRegex(req.user.email) },
+            { userId: req.user.id },
+          ],
+        };
 
     const payments = await paymentsCollection
-      .find({ userEmail: email })
+      .find(query)
       .sort({ createdAt: -1 })
       .toArray();
 
