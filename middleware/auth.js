@@ -123,7 +123,13 @@ export function createAuthMiddleware({ usersCollection }) {
       const rawRole = String(user.role || "donor").trim().toLowerCase();
       const role = ALLOWED_ROLES.has(rawRole) ? rawRole : "donor";
 
-     
+      req.user = {
+        id: String(user._id ?? user.id ?? subject),
+        name: String(user.name || ""),
+        email: String(user.email || "").trim().toLowerCase(),
+        role,
+        status: userStatus,
+      };
 
       next();
     } catch (error) {
